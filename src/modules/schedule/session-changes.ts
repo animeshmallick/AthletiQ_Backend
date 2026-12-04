@@ -69,7 +69,9 @@ import { anchorOf } from '../cycles/cycles.js';
 import { notifyAdmins, notifyInBackground, notifyUsers } from '../push/push.service.js';
 import {
   isLive,
+  noticeMakeupsReleased,
   releaseBookings,
+  releaseForGood,
   resolutionKey,
   resolutionsFor,
   settledStudents,
@@ -955,7 +957,7 @@ export async function missedSessions(user: MissedScope, now: Date = new Date()) 
     .where(
       and(eq(batches.isActive, true), sql`${batches.courseMonths} is not null`, missedScope(user)),
     );
-  if (!list.length) return { open: [], unconfirmed: [] };
+  if (!list.length) return { open: [], unconfirmed: [], cancelled: [] };
   const ids = list.map((b) => b.id);
   const from = addDays(today, -ADMIN_DAYS);
   const inRange = <T extends { batchId: string; date: IsoDate }>(rows: T[]) =>
@@ -986,12 +988,32 @@ export async function missedSessions(user: MissedScope, now: Date = new Date()) 
   const came = new Set(marks.map((m) => resolutionKey(m.batchId, m.date, m.studentId)));
   const open = [];
   const unconfirmed = [];
+  const cancelled = [];
   for (const b of list) {
     for (const s of schedule.get(b.id) ?? []) {
       if (b.courseSetOn && rosterDay(s) < b.courseSetOn) continue;
       const key = `${b.id}:${s.date}`;
       const c = off.get(key);
-      if (c?.closedAt) continue;
+      if (c?.closedAt) {
+        const original = rosterDay(s);
+        cancelled.push({
+          batch: { id: b.id, name: b.name, coach: b.coach },
+          date: s.date,
+          originalDate: original,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          students: affectedOf(members, b.id, s).length,
+          reason: c.reason,
+          closedReason: c.closedReason,
+          cancelledById: c.cancelledById,
+          closedById: c.closedById,
+          closedAt: c.closedAt,
+          /** Who can still reopen it: admins until here, the coach who cancelled it until coachUntil. */
+          adminUntil: addDays(original, ADMIN_DAYS),
+          coachUntil: addDays(original, RESCHEDULE_DAYS),
+        });
+        continue;
+      }
       const original = rosterDay(s);
       const stands = (id: string) => settled.get(resolutionKey(b.id, original, id));
       const over = instantAt(s.date, s.endTime) <= now;
@@ -1035,7 +1057,12 @@ export async function missedSessions(user: MissedScope, now: Date = new Date()) 
     }
   }
   const byDate = (a: { date: string }, b: { date: string }) => a.date.localeCompare(b.date);
-  return { open: open.sort(byDate), unconfirmed: unconfirmed.sort(byDate) };
+  return {
+    open: open.sort(byDate),
+    unconfirmed: unconfirmed.sort(byDate),
+    // Latest first.
+    cancelled: cancelled.sort((a, b) => b.date.localeCompare(a.date)),
+  };
 }
 
 /**
@@ -1071,8 +1098,34 @@ async function markOptional<
 }
 
 sessionChangesRouter.get('/missed', async (req, res) => {
-  const { open, unconfirmed } = await missedSessions(currentUser(req));
-  ok(res, { open: await markOptional(open), unconfirmed });
+  const user = currentUser(req);
+  const { open, unconfirmed, cancelled } = await missedSessions(user);
+  const today = todayInAppTz();
+  const people = [
+    ...new Set(cancelled.flatMap((c) => [c.cancelledById, c.closedById]).filter((x) => !!x)),
+  ] as string[];
+  const names = new Map(
+    people.length
+      ? (
+          await db
+            .select({ id: users.id, name: users.name })
+            .from(users)
+            .where(inArray(users.id, people))
+        ).map((u) => [u.id, u.name])
+      : [],
+  );
+  ok(res, {
+    open: await markOptional(open),
+    unconfirmed,
+    cancelled: cancelled.map(({ cancelledById, closedById, adminUntil, coachUntil, ...c }) => ({
+      ...c,
+      cancelledBy: cancelledById ? (names.get(cancelledById) ?? null) : null,
+      closedBy: closedById ? (names.get(closedById) ?? null) : null,
+      canReopen: isAdmin(user)
+        ? today <= adminUntil
+        : closedById === user.id && c.batch.coach.id === user.id && today <= coachUntil,
+    })),
+  });
 });
 
 const KeyBody = z.object({ batchId: zId, date: zIsoDate });
@@ -1128,30 +1181,129 @@ sessionChangesRouter.post('/missed/confirm', requireAdmin, async (req, res) => {
 
 const CloseBody = KeyBody.extend({
   reason: z.string().trim().min(3, 'Please give a reason').max(300),
+  /** Go ahead although make-ups are booked (they are cancelled). */
+  confirm: z.boolean().optional(),
 });
 
-/** Admin: a missed session won't be rescheduled. */
-sessionChangesRouter.post('/missed/close', requireAdmin, async (req, res) => {
-  const { batchId, date, reason } = parse(CloseBody, req.body);
-  const user = currentUser(req);
-  const [row] = await db
-    .update(sessionCancellations)
-    .set({ closedAt: new Date(), closedById: user.id, closedReason: reason })
-    .where(
-      and(
-        eq(sessionCancellations.batchId, batchId),
-        eq(sessionCancellations.date, date),
-        isNull(sessionCancellations.closedAt),
-      ),
-    )
-    .returning();
+/** The batch's own coach (not a substitute) or an admin: missed sessions they decide about. */
+async function ownBatch(tx: DbOrTx, user: AuthUser, batchId: string) {
+  const batch = await batchIn(tx, batchId);
+  if (!isAdmin(user) && batch.coachId !== user.id) throw AppError.notFound('Missed session');
+  return batch;
+}
+
+/** The missed session's cancellation, and the day its students and make-ups belong to. */
+async function missedRow(tx: DbOrTx, batch: Batch, date: IsoDate) {
+  const [row] = await tx
+    .select()
+    .from(sessionCancellations)
+    .where(and(eq(sessionCancellations.batchId, batch.id), eq(sessionCancellations.date, date)));
   if (!row) throw AppError.notFound('Missed session');
-  await audit({
-    ...auditCtx(req),
-    action: 'session.missed_closed',
-    entityType: 'batch',
-    entityId: batchId,
-    metadata: { date, reason },
+  const s = await sessionOn(batch, date, tx);
+  return { row, day: s ? rosterDay(s) : date };
+}
+
+/**
+ * A missed session won't be made up, for any of its students: admins, and the batch's own coach at
+ * any time while it is open. Refused once a student has made it up elsewhere; make-ups still to
+ * come are cancelled once confirmed. Fees don't change.
+ */
+sessionChangesRouter.post('/missed/close', async (req, res) => {
+  const { batchId, date, reason, confirm } = parse(CloseBody, req.body);
+  const user = currentUser(req);
+  const { batch, released } = await db.transaction(async (tx) => {
+    await lockSchedule(tx);
+    const batch = await ownBatch(tx, user, batchId);
+    const { row, day } = await missedRow(tx, batch, date);
+    if (row.closedAt) throw AppError.conflict('This session is already cancelled for good.');
+    const released = await releaseForGood(tx, batchId, day, confirm);
+    await tx
+      .update(sessionCancellations)
+      .set({ closedAt: new Date(), closedById: user.id, closedReason: reason })
+      .where(eq(sessionCancellations.id, row.id));
+    await audit(
+      {
+        ...auditCtx(req),
+        action: 'session.missed_closed',
+        entityType: 'batch',
+        entityId: batchId,
+        metadata: { date, reason, released: released.length || undefined },
+      },
+      tx,
+    );
+    return { batch, released };
   });
-  ok(res, { closed: true });
+  notifyInBackground(() => noticeMakeupsReleased(released, batch.name, user.id));
+  const message = {
+    category: 'sessions' as const,
+    icon: '🚫',
+    title: `${batch.name} on ${nice(date)} is cancelled for good`,
+    body: `${user.name}: ${reason}. It won’t be made up.`,
+    link: '/missed-sessions?tab=cancelled',
+    tag: `missed-${batchId}-${date}`,
+  };
+  notifyInBackground(() =>
+    isAdmin(user)
+      ? batch.coachId === user.id
+        ? Promise.resolve()
+        : notifyUsers([batch.coachId], message)
+      : notifyAdmins(message),
+  );
+  ok(res, { closed: true, released: released.length });
+});
+
+/**
+ * Back to Missed sessions, to be made up after all: admins within 90 days of the session; the coach
+ * who cancelled it for good, within the 30 days a coach has to reschedule it.
+ */
+sessionChangesRouter.post('/missed/reopen', async (req, res) => {
+  const { batchId, date } = parse(KeyBody, req.body);
+  const user = currentUser(req);
+  const today = todayInAppTz();
+  const batch = await db.transaction(async (tx) => {
+    await lockSchedule(tx);
+    const batch = await ownBatch(tx, user, batchId);
+    const { row, day } = await missedRow(tx, batch, date);
+    if (!row.closedAt) throw AppError.conflict('This session isn’t cancelled for good.');
+    if (isAdmin(user)) {
+      if (today > addDays(day, ADMIN_DAYS))
+        throw AppError.unprocessable(
+          `It is more than ${ADMIN_DAYS} days old, so it can’t be made up any more.`,
+        );
+    } else {
+      if (row.closedById !== user.id)
+        throw AppError.forbidden('Ask an admin: someone else cancelled it for good.');
+      if (today > addDays(day, RESCHEDULE_DAYS))
+        throw AppError.unprocessable(
+          `It is more than ${RESCHEDULE_DAYS} days old. Ask an admin to reopen it.`,
+        );
+    }
+    await tx
+      .update(sessionCancellations)
+      .set({ closedAt: null, closedById: null, closedReason: null })
+      .where(eq(sessionCancellations.id, row.id));
+    await audit(
+      {
+        ...auditCtx(req),
+        action: 'session.missed_reopened',
+        entityType: 'batch',
+        entityId: batchId,
+        metadata: { date, closedReason: row.closedReason },
+      },
+      tx,
+    );
+    return batch;
+  });
+  if (isAdmin(user) && batch.coachId !== user.id)
+    notifyInBackground(() =>
+      notifyUsers([batch.coachId], {
+        category: 'sessions',
+        icon: '📅',
+        title: `${batch.name} on ${nice(date)} is to be made up after all`,
+        body: 'Reschedule it, or book its students into other batches.',
+        link: '/missed-sessions',
+        tag: `missed-${batchId}-${date}`,
+      }),
+    );
+  ok(res, { reopened: true });
 });

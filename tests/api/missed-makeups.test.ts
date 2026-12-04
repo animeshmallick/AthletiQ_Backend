@@ -416,3 +416,160 @@ describe('making up a missed session student by student', () => {
     expect(await open(s)).toEqual([]);
   });
 });
+
+type Cancelled = {
+  batch: { id: string };
+  date: string;
+  reason: string;
+  closedReason: string | null;
+  closedBy: string | null;
+  cancelledBy: string | null;
+  canReopen: boolean;
+  students: number;
+};
+const cancelledOf = async (s: Ctx, api = s.coach$) =>
+  ((await api.get(ROOT).expect(200)).body.data.cancelled as Cancelled[]).filter(
+    (m) => m.batch.id === s.main.id,
+  );
+const forGood = (s: Ctx, extra: object = {}, api = s.coach$) =>
+  api.post(`${ROOT}/close`, { batchId: s.main.id, date: DAY, reason: 'Ground closed', ...extra });
+const reopen = (s: Ctx, api = s.coach$) =>
+  api.post(`${ROOT}/reopen`, { batchId: s.main.id, date: DAY });
+
+describe('cancelling a missed session for good', () => {
+  it('the batch’s coach or an admin; listed as cancelled; reopened by whoever may', async () => {
+    const s = await setup();
+    // Another coach can't, and doesn't see it.
+    await forGood(s, {}, s.other$).expect(404);
+    await forGood(s, { reason: 'x' }).expect(400);
+    expect((await forGood(s).expect(200)).body.data).toEqual({ closed: true, released: 0 });
+    await forGood(s).expect(409);
+    expect(await open(s)).toEqual([]);
+    expect(await cancelledOf(s)).toEqual([
+      expect.objectContaining({
+        date: DAY,
+        reason: 'Unwell',
+        closedReason: 'Ground closed',
+        closedBy: s.coach.name,
+        cancelledBy: s.coach.name,
+        canReopen: true,
+        students: 2,
+      }),
+    ]);
+    expect(await cancelledOf(s, s.other$)).toEqual([]);
+    // Nobody can book its students in any more; fees are untouched.
+    await book(s, s.anya.id).expect(422);
+    await reopen(s, s.other$).expect(404);
+    await reopen(s).expect(200);
+    await reopen(s).expect(409);
+    expect(await open(s)).toEqual([expect.objectContaining({ date: DAY, pending: 2 })]);
+    expect(await cancelledOf(s)).toEqual([]);
+
+    // Cancelled for good by an admin: only an admin brings it back.
+    await forGood(s, {}, s.admin$).expect(200);
+    expect((await cancelledOf(s))[0]).toMatchObject({ closedBy: s.admin.name, canReopen: false });
+    await reopen(s).expect(403);
+    expect((await cancelledOf(s, s.admin$))[0]!.canReopen).toBe(true);
+    await reopen(s, s.admin$).expect(200);
+
+    // The coach's own: within their 30 days.
+    await forGood(s).expect(200);
+    await goTo(s, '2026-04-11');
+    expect((await cancelledOf(s))[0]!.canReopen).toBe(false);
+    await reopen(s).expect(422);
+    await reopen(s, s.admin$).expect(200);
+    // Past the coach's 30 days it can still be cancelled for good by them.
+    await forGood(s).expect(200);
+  });
+
+  it('cancels make-ups still to come once confirmed, for everyone or no one', async () => {
+    const s = await setup();
+    await book(s, s.anya.id).expect(201);
+    const asked = await forGood(s).expect(409);
+    expect(asked.body.error.message).toBe(
+      'A make-up booking will be cancelled too: Anya (Evening, 14 Mar 2026).',
+    );
+    expect(asked.body.error.details.warnings).toEqual([{ code: 'makeups-booked', count: 1 }]);
+    expect(await db.select().from(makeupSessions)).toHaveLength(1);
+    expect((await forGood(s, { confirm: true }).expect(200)).body.data.released).toBe(1);
+    expect(await db.select().from(makeupSessions)).toEqual([]);
+    expect((await roster(s, s.evening.id, '2026-03-14')).map((x) => x.fullName)).toEqual(['Evie']);
+    // Reopened: the booking is gone, so Anya needs a make-up again.
+    await reopen(s).expect(200);
+    expect((await open(s))[0]).toMatchObject({ pending: 2, booked: 0 });
+  });
+
+  it('is refused once a student has made it up in another batch', async () => {
+    const s = await setup();
+    await book(s, s.anya.id).expect(201);
+    await goTo(s, '2026-03-14', '12:00:00');
+    await checkIn(s.coach.id, s.evening.id, '2026-03-14');
+    const refused = await forGood(s, { confirm: true }).expect(409);
+    expect(refused.body.error.message).toContain('already made this session up');
+    expect(await cancelledOf(s)).toEqual([]);
+    // Bhavin is marked as not needing it instead, and the session is done.
+    await s.coach$
+      .post(`${ROOT}/excuse`, { ...key(s, s.bhavin.id), reason: 'Injured' })
+      .expect(201);
+    expect(await open(s)).toEqual([]);
+  });
+
+  it('can be chosen when cancelling: straight to Cancelled, never by a substitute', async () => {
+    const s = await setup();
+    const cancel = (date: string, extra: object = {}, api = s.coach$) =>
+      api.post(`/api/v1/batches/${s.main.id}/cancellations`, {
+        date,
+        reason: 'Holi',
+        forGood: true,
+        ...extra,
+      });
+    await cancel('2026-03-16').expect(201);
+    // Only the session missed in setup waits to be made up.
+    expect((await open(s)).map((m: { date: string }) => m.date)).toEqual([DAY]);
+    expect(await cancelledOf(s)).toEqual([
+      expect.objectContaining({ date: '2026-03-16', reason: 'Holi', closedReason: 'Holi' }),
+    ]);
+    // Brought back on: it runs after all.
+    await s.coach$.delete(`/api/v1/batches/${s.main.id}/cancellations/2026-03-16`).expect(204);
+    expect(await cancelledOf(s)).toEqual([]);
+
+    // A substitute covering the day may only cancel it to be made up later.
+    const sub = await makeUser('coach');
+    await s.admin$
+      .post('/api/v1/substitutions', {
+        batchId: s.main.id,
+        substituteCoachId: sub.id,
+        fromDate: '2026-03-18',
+        toDate: '2026-03-18',
+        reason: 'Leave',
+      })
+      .expect(201);
+    const sub$ = await as(sub);
+    await cancel('2026-03-18', {}, sub$).expect(403);
+    await cancel('2026-03-18', { forGood: false }, sub$).expect(201);
+    expect(await open(s, s.admin$)).toEqual([
+      expect.objectContaining({ date: DAY }),
+      expect.objectContaining({ date: '2026-03-18' }),
+    ]);
+    await cancel('2026-03-20').expect(201);
+
+    // A rescheduled session: warned first.
+    await s.coach$
+      .post(`/api/v1/batches/${s.main.id}/session-changes`, {
+        sessionDate: DAY,
+        date: '2026-03-15',
+        startTime: '06:00',
+        endTime: '08:00',
+        confirm: true,
+      })
+      .expect(201);
+    const warned = await cancel('2026-03-15').expect(409);
+    expect(warned.body.error.message).toBe(
+      'This session was rescheduled here from 11 Mar 2026. Cancelling it for good means its students won’t have it at all.',
+    );
+    await cancel('2026-03-15', { confirm: true }).expect(201);
+    expect((await cancelledOf(s)).map((c) => c.date)).toEqual(['2026-03-20', '2026-03-15']);
+    // The substitute's cancellation still waits to be made up.
+    expect((await open(s)).map((m: { date: string }) => m.date)).toEqual(['2026-03-18']);
+  });
+});

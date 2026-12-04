@@ -10,7 +10,15 @@ import {
   studentAttendance,
   users,
 } from '../../db/schema/index.js';
-import { addDays, diffDays, onDay, todayInAppTz, type IsoDate } from '../../lib/dates.js';
+import {
+  addDays,
+  diffDays,
+  formatDisplayDate,
+  onDay,
+  todayInAppTz,
+  type IsoDate,
+} from '../../lib/dates.js';
+import type { AuthUser } from '../auth/auth.types.js';
 import { AppError } from '../../lib/errors.js';
 import { created, noContent, ok } from '../../lib/http.js';
 import { parse, zId, zIdParam, zIsoDate } from '../../lib/validation.js';
@@ -19,7 +27,13 @@ import { assertBatchAccess } from '../access/access.js';
 import { audit, auditCtx } from '../audit/audit.service.js';
 import { noticeSessionCancelled } from '../push/coach-notices.js';
 import { notifyAdmins, notifyInBackground } from '../push/push.service.js';
-import { releaseBookings, resolutionsFor } from '../schedule/makeups.js';
+import { isAdmin } from '../access/access.js';
+import {
+  noticeMakeupsReleased,
+  releaseBookings,
+  releaseForGood,
+  resolutionsFor,
+} from '../schedule/makeups.js';
 import { noticeMakeupsLost } from '../schedule/missed-makeups.routes.js';
 import { lockSchedule } from '../schedule/session-changes.js';
 import { requireSession, rosterDay, sessionOn } from '../schedule/schedule.js';
@@ -99,7 +113,19 @@ cancellationsRouter.get('/:id/cancellations', async (req, res) => {
 const CancelBody = z.object({
   date: zIsoDate,
   reason: z.string().trim().min(3, 'Please give a reason').max(300),
+  /** Not made up at all (e.g. a holiday): straight to Cancelled instead of Missed sessions. */
+  forGood: z.boolean().optional(),
+  /** Go ahead despite the warnings (a rescheduled session, make-ups booked). */
+  confirm: z.boolean().optional(),
 });
+
+/** Only the batch's own coach or an admin decides a session won't be made up (not a substitute). */
+export function assertMayCancelForGood(user: AuthUser, batch: { coachId: string }) {
+  if (!isAdmin(user) && batch.coachId !== user.id)
+    throw AppError.forbidden(
+      'Only the batch’s own coach or an admin can cancel a session for good. Cancel it to be made up later instead.',
+    );
+}
 
 cancellationsRouter.post('/:id/cancellations', async (req, res) => {
   const { id } = parse(zIdParam, req.params);
@@ -109,6 +135,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
   const today = todayInAppTz();
 
   await requireSession(batch, body.date);
+  if (body.forGood) assertMayCancelForGood(user, batch);
   if (diffDays(today, body.date) > MAX_DAYS_AHEAD) {
     throw AppError.unprocessable(`Sessions can be cancelled up to ${MAX_DAYS_AHEAD} days ahead`);
   }
@@ -118,11 +145,12 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
     );
   }
 
-  const row = await db.transaction(async (tx) => {
+  const { row, released } = await db.transaction(async (tx) => {
+    if (body.forGood) await lockSchedule(tx);
     // Serialised with check-ins, attendance and moves of this batch, so both can't be recorded.
     const [locked] = await tx.select().from(batches).where(eq(batches.id, id)).for('update');
     // It may have been moved away meanwhile.
-    await requireSession(locked!, body.date, tx);
+    const s = await requireSession(locked!, body.date, tx);
     const [marks, checkIns] = await Promise.all([
       tx.$count(
         studentAttendance,
@@ -140,31 +168,50 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
       );
     }
 
+    let gone: Awaited<ReturnType<typeof releaseForGood>> = [];
+    if (body.forGood) {
+      if (s.kind === 'moved' && !body.confirm)
+        throw AppError.conflict(
+          `This session was rescheduled here from ${formatDisplayDate(s.originalDate!)}. Cancelling it for good means its students won’t have it at all.`,
+          { warnings: [{ code: 'rescheduled' }] },
+        );
+      gone = await releaseForGood(tx, id, rosterDay(s), body.confirm);
+    }
     const [added] = await tx
       .insert(sessionCancellations)
-      .values({ batchId: id, date: body.date, reason: body.reason, cancelledById: user.id })
+      .values({
+        batchId: id,
+        date: body.date,
+        reason: body.reason,
+        cancelledById: user.id,
+        ...(body.forGood
+          ? { closedAt: new Date(), closedById: user.id, closedReason: body.reason }
+          : {}),
+      })
       .returning();
     await audit(
       {
         ...auditCtx(req),
-        action: 'session.cancelled',
+        action: body.forGood ? 'session.cancelled_for_good' : 'session.cancelled',
         entityType: 'batch',
         entityId: id,
-        metadata: body,
+        metadata: { date: body.date, reason: body.reason, released: gone.length || undefined },
       },
       tx,
     );
-    return added;
+    return { row: added, released: gone };
   });
+
   notifyInBackground(() => noticeSessionCancelled(id, body.date, user.id, body.reason));
   notifyInBackground(() => noticeMakeupsLost(id, body.date, user.id));
+  notifyInBackground(() => noticeMakeupsReleased(released, batch.name, user.id));
   if (user.role === 'coach')
     notifyInBackground(() =>
       notifyAdmins({
         category: 'sessions',
         icon: '🚫',
         title: `${batch.name} is cancelled ${onDay(body.date)}`,
-        body: `${user.name}: ${body.reason}. It can be rescheduled.`,
+        body: `${user.name}: ${body.reason}. ${body.forGood ? 'Cancelled for good: it won’t be made up.' : 'It can be rescheduled.'}`,
         link: '/missed-sessions',
         tag: `session-${id}-${body.date}`,
       }),
@@ -179,6 +226,11 @@ cancellationsRouter.delete('/:id/cancellations/:date', async (req, res) => {
   const row = await db.transaction(async (tx) => {
     await lockSchedule(tx);
     const [batch] = await tx.select().from(batches).where(eq(batches.id, id)).for('update');
+    const [was] = await tx
+      .select({ closedAt: sessionCancellations.closedAt })
+      .from(sessionCancellations)
+      .where(and(eq(sessionCancellations.batchId, id), eq(sessionCancellations.date, date)));
+    if (was?.closedAt) assertMayCancelForGood(user, batch!);
     // Rescheduled: undo that first, or the batch would run twice for one session.
     if (!(await sessionOn(batch!, date, tx)))
       throw AppError.conflict('This session was rescheduled. Undo the reschedule first.');

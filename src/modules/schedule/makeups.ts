@@ -23,7 +23,16 @@ import {
   students,
   users,
 } from '../../db/schema/index.js';
-import { instantAt, maxDate, minDate, todayInAppTz, type IsoDate } from '../../lib/dates.js';
+import {
+  formatDisplayDate,
+  instantAt,
+  maxDate,
+  minDate,
+  todayInAppTz,
+  type IsoDate,
+} from '../../lib/dates.js';
+import { AppError } from '../../lib/errors.js';
+import { notifyUsers } from '../push/push.service.js';
 import {
   belongsTo,
   memberSessions,
@@ -212,6 +221,95 @@ export async function releaseBookings(
       ),
     );
   return gone;
+}
+
+/**
+ * A missed session is cancelled for good for every student or for none: refused once a student has
+ * made it up in another batch. Make-ups still to come are named and must be confirmed; they are then
+ * released. Returns the released ones.
+ */
+export async function releaseForGood(
+  tx: DbOrTx,
+  batchId: string,
+  day: IsoDate,
+  confirm?: boolean,
+): Promise<Resolution[]> {
+  const stands = [...(await resolutionsFor([batchId], { day, tx })).values()];
+  const done = stands.filter((r) => r.state === 'made-up').length;
+  if (done)
+    throw AppError.conflict(
+      `${done === 1 ? 'A student has' : `${done} students have`} already made this session up in another batch, so it can’t be cancelled for good. Mark the others as not needing it instead.`,
+    );
+  const booked = stands.filter((r) => r.state === 'booked' && r.makeup);
+  if (booked.length && !confirm) {
+    const names = new Map(
+      (
+        await tx
+          .select({ id: students.id, name: students.fullName })
+          .from(students)
+          .where(
+            inArray(
+              students.id,
+              booked.map((r) => r.studentId),
+            ),
+          )
+      ).map((s) => [s.id, s.name]),
+    );
+    throw AppError.conflict(
+      `${booked.length === 1 ? 'A make-up booking' : `${booked.length} make-up bookings`} will be cancelled too: ${booked
+        .map(
+          (r) =>
+            `${names.get(r.studentId) ?? 'a student'} (${r.makeup!.batchName}, ${formatDisplayDate(r.makeup!.date)})`,
+        )
+        .join(', ')}.`,
+      { warnings: [{ code: 'makeups-booked', count: booked.length }] },
+    );
+  }
+  return releaseBookings(tx, batchId, day, ['booked', 'lapsed']);
+}
+
+/** Tells the coaches whose sessions lose make-up students when a missed session is cancelled for good. */
+export async function noticeMakeupsReleased(
+  released: Resolution[],
+  homeName: string,
+  actorId: string,
+) {
+  const coming = released.filter((r) => r.state === 'booked' && r.makeup);
+  if (!coming.length) return;
+  const [hosts, names] = await Promise.all([
+    db
+      .select({ id: batches.id, coachId: batches.coachId })
+      .from(batches)
+      .where(inArray(batches.id, [...new Set(coming.map((r) => r.makeup!.batchId))])),
+    db
+      .select({ id: students.id, name: students.fullName })
+      .from(students)
+      .where(
+        inArray(
+          students.id,
+          coming.map((r) => r.studentId),
+        ),
+      ),
+  ]);
+  const coachOf = new Map(hosts.map((h) => [h.id, h.coachId]));
+  const nameOf = new Map(names.map((n) => [n.id, n.name]));
+  for (const coachId of new Set(coming.map((r) => coachOf.get(r.makeup!.batchId)))) {
+    if (!coachId || coachId === actorId) continue;
+    const theirs = coming.filter((r) => coachOf.get(r.makeup!.batchId) === coachId);
+    await notifyUsers([coachId], {
+      category: 'sessions',
+      icon: '🔁',
+      title: theirs.length === 1 ? 'A make-up student won’t come' : 'Make-up students won’t come',
+      body: `${theirs
+        .map(
+          (r) =>
+            `${nameOf.get(r.studentId) ?? 'A student'} (${r.makeup!.batchName}, ${formatDisplayDate(r.makeup!.date)})`,
+        )
+        .join(', ')}: ${homeName} was cancelled for good.`,
+      link: '/attendance',
+      tag: `makeup-released-${theirs[0]!.missedBatchId}-${theirs[0]!.missedDate}`,
+    });
+  }
 }
 
 export interface MakeupOption {

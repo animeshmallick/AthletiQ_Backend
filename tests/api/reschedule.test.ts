@@ -418,15 +418,16 @@ describe('missed sessions', () => {
       expect.arrayContaining(['missed-sessions', 'unconfirmed-sessions']),
     );
     expect(await kinds(s.coach)).not.toContain('unconfirmed-sessions');
-    await s.coach$
+    // A substitute doesn't decide that it won't be made up.
+    await s.sub$
       .post('/api/v1/session-changes/missed/close', { ...key, reason: 'No ground' })
-      .expect(403);
+      .expect(404);
     await s.admin$
       .post('/api/v1/session-changes/missed/close', { ...key, reason: 'No ground' })
       .expect(200);
     await s.admin$
       .post('/api/v1/session-changes/missed/close', { ...key, reason: 'No ground' })
-      .expect(404);
+      .expect(409);
     expect((await list()).open).toEqual([]);
     expect(
       (await change(s, { sessionDate: '2026-03-09', date: '2026-03-14' })).body.error.message,
