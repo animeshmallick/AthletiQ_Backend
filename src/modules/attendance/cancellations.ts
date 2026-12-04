@@ -113,7 +113,10 @@ cancellationsRouter.get('/:id/cancellations', async (req, res) => {
 const CancelBody = z.object({
   date: zIsoDate,
   reason: z.string().trim().min(3, 'Please give a reason').max(300),
-  /** Not made up at all (e.g. a holiday): straight to Cancelled instead of Missed sessions. */
+  /**
+   * Cancelled for good (straight to Cancelled), the default for the batch's own coach and admins.
+   * False: it waits in Missed sessions → To make up, the only choice a substitute has.
+   */
   forGood: z.boolean().optional(),
   /** Go ahead despite the warnings (a rescheduled session, make-ups booked). */
   confirm: z.boolean().optional(),
@@ -136,6 +139,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
 
   await requireSession(batch, body.date);
   if (body.forGood) assertMayCancelForGood(user, batch);
+  const forGood = body.forGood ?? (isAdmin(user) || batch.coachId === user.id);
   if (diffDays(today, body.date) > MAX_DAYS_AHEAD) {
     throw AppError.unprocessable(`Sessions can be cancelled up to ${MAX_DAYS_AHEAD} days ahead`);
   }
@@ -146,7 +150,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
   }
 
   const { row, released } = await db.transaction(async (tx) => {
-    if (body.forGood) await lockSchedule(tx);
+    if (forGood) await lockSchedule(tx);
     // Serialised with check-ins, attendance and moves of this batch, so both can't be recorded.
     const [locked] = await tx.select().from(batches).where(eq(batches.id, id)).for('update');
     // It may have been moved away meanwhile.
@@ -169,7 +173,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
     }
 
     let gone: Awaited<ReturnType<typeof releaseForGood>> = [];
-    if (body.forGood) {
+    if (forGood) {
       if (s.kind === 'moved' && !body.confirm)
         throw AppError.conflict(
           `This session was rescheduled here from ${formatDisplayDate(s.originalDate!)}. Cancelling it for good means its students won’t have it at all.`,
@@ -184,7 +188,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
         date: body.date,
         reason: body.reason,
         cancelledById: user.id,
-        ...(body.forGood
+        ...(forGood
           ? { closedAt: new Date(), closedById: user.id, closedReason: body.reason }
           : {}),
       })
@@ -192,7 +196,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
     await audit(
       {
         ...auditCtx(req),
-        action: body.forGood ? 'session.cancelled_for_good' : 'session.cancelled',
+        action: forGood ? 'session.cancelled_for_good' : 'session.cancelled',
         entityType: 'batch',
         entityId: id,
         metadata: { date: body.date, reason: body.reason, released: gone.length || undefined },
@@ -211,7 +215,7 @@ cancellationsRouter.post('/:id/cancellations', async (req, res) => {
         category: 'sessions',
         icon: '🚫',
         title: `${batch.name} is cancelled ${onDay(body.date)}`,
-        body: `${user.name}: ${body.reason}. ${body.forGood ? 'Cancelled for good: it won’t be made up.' : 'It can be rescheduled.'}`,
+        body: `${user.name}: ${body.reason}. ${forGood ? 'Cancelled for good: it won’t be made up.' : 'It can be rescheduled.'}`,
         link: '/missed-sessions',
         tag: `session-${id}-${body.date}`,
       }),

@@ -35,9 +35,13 @@ describe('missed-session notices', () => {
   it('tells admins once about unconfirmed sessions, 30 days passed and cycles ending with sessions owed', async () => {
     const { batch, admin } = await setup();
     setToday('2026-03-03');
-    expect((await sendMissedNotices()).sent).toBe(1); // Mon 2 Mar: nobody checked in
+    // Mon 2 Mar: nobody checked in. Admins are told, and the coach, who decides what it was.
+    expect((await sendMissedNotices()).sent).toBe(2);
     expect((await sendMissedNotices()).sent).toBe(0);
-    expect(await titles()).toContainEqual(expect.stringContaining('missed or held?'));
+    expect((await titles()).sort()).toEqual([
+      expect.stringContaining('Main on 02 Mar 2026: missed or held?'),
+      expect.stringContaining('Main on 02 Mar 2026: no check-in'),
+    ]);
     const r = await (
       await as(admin)
     ).post('/api/v1/session-changes/missed/confirm', {

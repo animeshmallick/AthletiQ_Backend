@@ -345,6 +345,7 @@ describe('coach notices', () => {
       .post(`/api/v1/batches/${batch.id}/cancellations`, {
         date: '2026-03-11',
         reason: 'Ground under repair',
+        forGood: false,
       })
       .expect(201);
     await settle(sent, 1);
@@ -364,6 +365,7 @@ describe('coach notices', () => {
       .post(`/api/v1/batches/${batch.id}/cancellations`, {
         date: '2026-03-12',
         reason: 'Unwell today',
+        forGood: false,
       })
       .expect(201);
     await new Promise((r) => setTimeout(r, 50));

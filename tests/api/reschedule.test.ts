@@ -61,7 +61,11 @@ async function setup(now = '2026-03-10') {
 type Ctx = Awaited<ReturnType<typeof setup>>;
 const cancel = (s: Ctx, date: string, api = s.coach$) =>
   api
-    .post(`/api/v1/batches/${s.main.id}/cancellations`, { date, reason: 'Coach unwell' })
+    .post(`/api/v1/batches/${s.main.id}/cancellations`, {
+      date,
+      reason: 'Coach unwell',
+      forGood: false,
+    })
     .expect(201);
 const change = (s: Ctx, body: object, api = s.coach$) =>
   api.post(`/api/v1/batches/${s.main.id}/session-changes`, {
@@ -382,6 +386,44 @@ describe('smart dates', () => {
 });
 
 describe('missed sessions', () => {
+  it('coach: an unconfirmed session of theirs goes to make up or straight to cancelled', async () => {
+    const s = await setup();
+    const list = async () =>
+      (await s.coach$.get('/api/v1/session-changes/missed').expect(200)).body.data;
+    const dates = (rows: { date: string }[]) => rows.map((m) => m.date);
+    expect(dates((await list()).unconfirmed)).toEqual(
+      expect.arrayContaining(['2026-03-06', '2026-03-09']),
+    );
+    const key = { batchId: s.main.id };
+    const close = (date: string) =>
+      s.coach$.post('/api/v1/session-changes/missed/close', { ...key, date, reason: 'Exams' });
+    await s.coach$
+      .post('/api/v1/session-changes/missed/confirm', { ...key, date: '2026-03-09' })
+      .expect(200);
+    await close('2026-03-06').expect(200);
+    const after = await list();
+    expect(dates(after.unconfirmed)).not.toContain('2026-03-06');
+    expect(dates(after.unconfirmed)).not.toContain('2026-03-09');
+    expect(dates(after.open)).toEqual(['2026-03-09']);
+    expect(after.cancelled).toEqual([
+      expect.objectContaining({
+        date: '2026-03-06',
+        reason: 'Missed by the coach',
+        closedReason: 'Exams',
+        canReopen: true,
+      }),
+    ]);
+    // Not over yet, or held: refused.
+    await close('2026-03-13').expect(422);
+    await checkIn(s.coach.id, s.main.id, '2026-03-04');
+    await close('2026-03-04').expect(409);
+    // Reopened, it waits to be made up.
+    await s.coach$
+      .post('/api/v1/session-changes/missed/reopen', { ...key, date: '2026-03-06' })
+      .expect(200);
+    expect(dates((await list()).open)).toEqual(['2026-03-06', '2026-03-09']);
+  });
+
   it('lists unconfirmed ones for an admin to confirm; cancelled ones to reschedule or close', async () => {
     const s = await setup();
     const list = async (api = s.admin$) =>
@@ -390,7 +432,8 @@ describe('missed sessions', () => {
     expect(before.open).toEqual([]);
     expect(before.unconfirmed.map((m: { date: string }) => m.date)).toContain('2026-03-09');
     const key = { batchId: s.main.id, date: '2026-03-09' };
-    await s.coach$.post('/api/v1/session-changes/missed/confirm', key).expect(403);
+    // The batch's own coach decides too; a substitute doesn't.
+    await s.sub$.post('/api/v1/session-changes/missed/confirm', key).expect(404);
     await s.admin$
       .post('/api/v1/session-changes/missed/confirm', { ...key, date: '2026-03-11' })
       .expect(422);
@@ -417,7 +460,7 @@ describe('missed sessions', () => {
     expect(await kinds(s.admin)).toEqual(
       expect.arrayContaining(['missed-sessions', 'unconfirmed-sessions']),
     );
-    expect(await kinds(s.coach)).not.toContain('unconfirmed-sessions');
+    expect(await kinds(s.coach)).toContain('unconfirmed-sessions');
     // A substitute doesn't decide that it won't be made up.
     await s.sub$
       .post('/api/v1/session-changes/missed/close', { ...key, reason: 'No ground' })

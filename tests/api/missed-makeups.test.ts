@@ -72,7 +72,11 @@ async function setup() {
   setToday('2026-03-12');
   const coach$ = await as(coach);
   await coach$
-    .post(`/api/v1/batches/${main.id}/cancellations`, { date: '2026-03-11', reason: 'Unwell' })
+    .post(`/api/v1/batches/${main.id}/cancellations`, {
+      date: '2026-03-11',
+      reason: 'Unwell',
+      forGood: false,
+    })
     .expect(201);
   return {
     admin,
@@ -283,6 +287,7 @@ describe('making up a missed session student by student', () => {
       .post(`/api/v1/batches/${s.evening.id}/cancellations`, {
         date: '2026-03-14',
         reason: 'Rain',
+        forGood: false,
       })
       .expect(201);
     expect((await open(s))[0]).toMatchObject({ pending: 1, booked: 1 });
@@ -397,7 +402,11 @@ describe('making up a missed session student by student', () => {
     // Restoring the session starts afresh.
     await s.coach$.delete(`/api/v1/batches/${s.main.id}/cancellations/${DAY}`).expect(204);
     await s.coach$
-      .post(`/api/v1/batches/${s.main.id}/cancellations`, { date: DAY, reason: 'Unwell again' })
+      .post(`/api/v1/batches/${s.main.id}/cancellations`, {
+        date: DAY,
+        reason: 'Unwell again',
+        forGood: false,
+      })
       .expect(201);
     expect((await open(s))[0]).toMatchObject({ pending: 2, excused: 0 });
   });

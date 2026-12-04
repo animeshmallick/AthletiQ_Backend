@@ -16,17 +16,33 @@ export async function sendMissedNotices(today: IsoDate = todayInAppTz(), now: Da
   const admins = await activeAdminIds();
   const { open, unconfirmed } = await missedSessions({ role: 'admin' }, now);
   let sent = 0;
-  const send = async (key: string, title: string, body: string, link: string) => {
+  const send = async (
+    key: string,
+    title: string,
+    body: string,
+    link: string,
+    to: string[] = admins,
+  ) => {
     const message = { category: 'approvals' as const, icon: '📅', title, body, link, tag: key };
-    if (await notifyOnce(key, admins, message)) sent++;
+    if (await notifyOnce(key, to, message)) sent++;
   };
-  for (const s of unconfirmed)
+  for (const s of unconfirmed) {
     await send(
       `unconfirmed:${s.batch.id}:${s.date}`,
       `${s.batch.name} on ${formatDisplayDate(s.date)}: missed or held?`,
-      `No check-in or attendance from ${s.batch.coach.name}. Confirm it.`,
+      `No check-in or attendance from ${s.batch.coach.name}.`,
       '/missed-sessions?tab=unconfirmed',
     );
+    // The coach decides: held, to make up, or cancelled.
+    if (!admins.includes(s.batch.coach.id))
+      await send(
+        `unconfirmed-coach:${s.batch.id}:${s.date}`,
+        `${s.batch.name} on ${formatDisplayDate(s.date)}: no check-in`,
+        'Mark attendance if it was held; otherwise make it up or cancel it.',
+        '/missed-sessions?tab=unconfirmed',
+        [s.batch.coach.id],
+      );
+  }
   for (const s of open.filter((m) => m.overdue))
     await send(
       `missed-30:${s.batch.id}:${s.date}`,

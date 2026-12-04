@@ -58,7 +58,7 @@ import {
 import { AppError } from '../../lib/errors.js';
 import { created, ok } from '../../lib/http.js';
 import { parse, zId, zIdParam, zIsoDate, zOptionalText, zTime } from '../../lib/validation.js';
-import { currentUser, requireAdmin } from '../../middleware/auth.js';
+import { currentUser } from '../../middleware/auth.js';
 import { getBatchOrThrow, isAdmin, isSubstituteFor } from '../access/access.js';
 import { audit, auditCtx } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
@@ -934,6 +934,13 @@ sessionChangesRouter.post('/:id/cancel', async (req, res) => {
 
 // ─── Missed sessions ─────────────────────────────────────────────────────────
 
+/** The batch's own coach (not a substitute) or an admin: missed sessions they decide about. */
+async function ownBatch(tx: DbOrTx, user: AuthUser, batchId: string) {
+  const batch = await batchIn(tx, batchId);
+  if (!isAdmin(user) && batch.coachId !== user.id) throw AppError.notFound('Missed session');
+  return batch;
+}
+
 /** Whose missed sessions: every batch's (the nightly job too), or a coach's own. */
 type MissedScope = { role: 'admin' } | Pick<AuthUser, 'id' | 'role'>;
 const missedScope = (user: MissedScope) =>
@@ -1130,19 +1137,27 @@ sessionChangesRouter.get('/missed', async (req, res) => {
 
 const KeyBody = z.object({ batchId: zId, date: zIsoDate });
 
-/** Admin: an unconfirmed session was missed (it can then be rescheduled). */
-sessionChangesRouter.post('/missed/confirm', requireAdmin, async (req, res) => {
+/** An unconfirmed session (ended, nothing recorded) can be marked missed: refused otherwise. */
+async function assertUnrecorded(tx: DbOrTx, batch: Batch, date: IsoDate) {
+  const s = await sessionOn(batch, date, tx);
+  if (!s) throw AppError.unprocessable(`${batch.name} has no session that day`);
+  if (instantAt(s.date, s.endTime) > new Date())
+    throw AppError.unprocessable('This session isn’t over yet.');
+  if (await hasRecords(batch.id, date, tx))
+    throw AppError.conflict('Attendance or a check-in is recorded, so it was held.');
+}
+
+/**
+ * Unconfirmed → To make up: the session was missed and will be made up (rescheduled, or student by
+ * student). The batch's own coach or an admin; the other side is told.
+ */
+sessionChangesRouter.post('/missed/confirm', async (req, res) => {
   const body = parse(KeyBody, req.body);
   const user = currentUser(req);
   await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(${LOCK})`);
-    const batch = await batchIn(tx, body.batchId);
-    const s = await sessionOn(batch, body.date, tx);
-    if (!s) throw AppError.unprocessable(`${batch.name} has no session that day`);
-    if (instantAt(s.date, s.endTime) > new Date())
-      throw AppError.unprocessable('This session isn’t over yet.');
-    if (await hasRecords(batch.id, body.date, tx))
-      throw AppError.conflict('Attendance or a check-in is recorded, so it was held.');
+    const batch = await ownBatch(tx, user, body.batchId);
+    await assertUnrecorded(tx, batch, body.date);
     const [row] = await tx
       .insert(sessionCancellations)
       .values({
@@ -1167,14 +1182,23 @@ sessionChangesRouter.post('/missed/confirm', requireAdmin, async (req, res) => {
   });
   const batch = await getBatchOrThrow(body.batchId);
   notifyInBackground(() =>
-    notifyUsers([batch.coachId], {
-      category: 'sessions',
-      icon: '📅',
-      title: `${batch.name} was missed on ${nice(body.date)}`,
-      body: `Reschedule it by ${nice(addDays(body.date, RESCHEDULE_DAYS))}.`,
-      link: '/missed-sessions',
-      tag: `missed-${batch.id}-${body.date}`,
-    }),
+    batch.coachId === user.id
+      ? notifyAdmins({
+          category: 'sessions',
+          icon: '📅',
+          title: `${batch.name} on ${nice(body.date)} was missed`,
+          body: `${user.name} will make it up (by ${nice(addDays(body.date, RESCHEDULE_DAYS))}).`,
+          link: '/missed-sessions',
+          tag: `missed-${batch.id}-${body.date}`,
+        })
+      : notifyUsers([batch.coachId], {
+          category: 'sessions',
+          icon: '📅',
+          title: `${batch.name} was missed on ${nice(body.date)}`,
+          body: `Reschedule it by ${nice(addDays(body.date, RESCHEDULE_DAYS))}.`,
+          link: '/missed-sessions',
+          tag: `missed-${batch.id}-${body.date}`,
+        }),
   );
   ok(res, { confirmed: true });
 });
@@ -1184,13 +1208,6 @@ const CloseBody = KeyBody.extend({
   /** Go ahead although make-ups are booked (they are cancelled). */
   confirm: z.boolean().optional(),
 });
-
-/** The batch's own coach (not a substitute) or an admin: missed sessions they decide about. */
-async function ownBatch(tx: DbOrTx, user: AuthUser, batchId: string) {
-  const batch = await batchIn(tx, batchId);
-  if (!isAdmin(user) && batch.coachId !== user.id) throw AppError.notFound('Missed session');
-  return batch;
-}
 
 /** The missed session's cancellation, and the day its students and make-ups belong to. */
 async function missedRow(tx: DbOrTx, batch: Batch, date: IsoDate) {
@@ -1214,6 +1231,21 @@ sessionChangesRouter.post('/missed/close', async (req, res) => {
   const { batch, released } = await db.transaction(async (tx) => {
     await lockSchedule(tx);
     const batch = await ownBatch(tx, user, batchId);
+    const [already] = await tx
+      .select({ id: sessionCancellations.id })
+      .from(sessionCancellations)
+      .where(and(eq(sessionCancellations.batchId, batchId), eq(sessionCancellations.date, date)));
+    // Unconfirmed (never marked missed): missed, and cancelled for good at once.
+    if (!already) {
+      await assertUnrecorded(tx, batch, date);
+      await tx.insert(sessionCancellations).values({
+        batchId,
+        date,
+        reason: 'Missed by the coach',
+        missed: true,
+        cancelledById: user.id,
+      });
+    }
     const { row, day } = await missedRow(tx, batch, date);
     if (row.closedAt) throw AppError.conflict('This session is already cancelled for good.');
     const released = await releaseForGood(tx, batchId, day, confirm);

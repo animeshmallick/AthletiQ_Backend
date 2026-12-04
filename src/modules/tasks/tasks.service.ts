@@ -182,13 +182,13 @@ export async function tasksFor(user: AuthUser, now: Date = new Date()) {
     });
   }
   const unsure = missed.unconfirmed.length;
-  if (unsure > 0 && user.role === 'admin')
+  if (unsure > 0)
     tasks.push({
       id: 'unconfirmed-sessions',
       kind: 'unconfirmed-sessions',
       severity: 'warning',
       title: `${unsure} session${unsure === 1 ? '' : 's'} without check-in or attendance`,
-      detail: 'Missed, or held and forgotten? Confirm each one',
+      detail: 'Held, to make up, or cancelled? Decide each one',
       link: '/missed-sessions?tab=unconfirmed',
       screen: '/missed-sessions',
       count: unsure,
